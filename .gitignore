@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Hasil crawl / output tool
+hasil*.txt
+findfile_*.txt
+findfile_*.json
+findfile_*.csv
+findfile_*.md
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
