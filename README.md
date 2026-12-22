@@ -37,6 +37,7 @@ Antarmuka berwarna penuh dengan banner animasi, progress bar, tabel hasil, dan r
 - **Crawling rekursif** dalam satu domain (BFS, request paralel).
 - **Deteksi file berdasarkan ekstensi** dari setiap URL yang ditemukan.
 - **Ekstensi fleksibel**: default `pdf, xlsx, docx` (+ doc, xls, ppt, pptx, csv), `--all` untuk ~85 ekstensi umum, atau `-e` untuk daftar sendiri.
+- **Encode URL otomatis** (`%20`, `%26`, `%28`, dst) agar link dengan spasi/karakter khusus tidak terpotong saat disalin, plus **perbaikan otomatis URL 404** dengan mencoba versi ter-encode.
 - **Ukuran file** diambil otomatis (bisa dimatikan dengan `--no-sizes`).
 - **Output full color + animasi**: banner reveal, spinner, progress bar, tabel, bar chart distribusi.
 - **Dwibahasa**: Indonesia / English (`-l id`, `-l en`, atau `FINDFILE_LANG`).
@@ -76,6 +77,8 @@ Dari setiap respons HTML, tool mengambil tautan dari:
 
 Semua link di-resolve menjadi URL absolut, fragment (`#...`) dibuang, dan skema non-HTTP (`javascript:`, `mailto:`, `tel:`, `data:`, `vbscript:`) diabaikan. Respons non-HTML tidak ditelusuri lebih lanjut.
 
+Banyak situs menulis `href` dengan spasi atau karakter khusus mentah (mis. `.../APBD 2025.pdf`), yang sering terpotong saat link disalin ke browser/chat. Secara default setiap URL di-encode (`encode_url()`: spasi → `%20`, `&` → `%26`, `(` → `%28`), tanpa meng-encode ganda URL yang sudah aman. Bisa dimatikan lewat `--no-encode` atau menjawab `n` pada prompt interaktif.
+
 ### 4. Klasifikasi file vs halaman
 
 Untuk setiap URL:
@@ -92,6 +95,8 @@ Ukuran diambil paralel dengan dua strategi:
 
 1. `HEAD` request → `Content-Length`.
 2. Jika gagal/tidak ada, `GET` dengan header `Range: bytes=0-0` → `Content-Range` atau `Content-Length`.
+
+Pada tahap ini juga dilakukan **perbaikan 404**: bila sebuah URL mengembalikan 404, tool mencoba ulang dengan encoding penuh (`%26`, `%28`, `%29`, dst). Jika versi ter-encode berhasil (200), URL di hasil akhir diganti otomatis dan jumlah perbaikan ditampilkan. URL yang tetap 404 dilaporkan sebagai informasi.
 
 File tanpa ukuran yang bisa dipastikan ditampilkan sebagai `-`.
 
@@ -188,6 +193,12 @@ findfile https://example.com/dokumen -e pdf -d 2
 findfile example.com --all -o hasil.json --format json
 findfile example.com -e pdf -o hasil.csv
 
+# simpan URL mentah tanpa encode
+findfile example.com --all --no-encode
+
+# paksa encode (default, berguna untuk URL dengan spasi / & / kurung)
+findfile example.com --encode
+
 # lebih cepat (tanpa ambil ukuran file)
 findfile example.com --all --no-sizes
 
@@ -216,7 +227,9 @@ findfile example.com --all -l en
 | `-c, --concurrency` | `10` | Jumlah request paralel |
 | `-t, --timeout` | `15` | Timeout per request (detik) |
 | `--delay` | `0` | Jeda antar batch (detik) |
-| `--no-sizes` | mati | Lewati pengambilan ukuran file |
+| `--encode` | aktif | Encode URL otomatis (spasi & karakter khusus → `%20`, `%26`, dll) |
+| `--no-encode` | mati | Simpan URL mentah apa adanya dari HTML |
+| `--no-sizes` | mati | Lewati pengambilan ukuran file (cek 404 tetap jalan) |
 | `--respect-robots` | mati | Patuhi `robots.txt` |
 | `--external` | mati | Ikut tampilkan file dari domain lain |
 | `-o, --output` | — | Simpan hasil ke file |
@@ -243,6 +256,8 @@ Jalankan `findfile` tanpa argumen. Tool akan menanyakan:
 [2] Semua file (semua ekstensi umum)
 [3] Custom (masukkan sendiri, pisahkan koma)
 ```
+
+3. **Encode URL** — `Lakukan encode URL? (Y/n)`: `y` / Enter → semua URL hasil otomatis di-encode; `n` → URL disimpan mentah (namun URL yang 404 tetap dicoba diperbaiki dengan encode saat pengecekan). Bisa dilewati dengan `--encode` / `--no-encode`.
 
 Setelah crawl selesai, akan ditawari menyimpan hasil (`y/N`), dengan nama file default `findfile_<host>_<timestamp>.txt`.
 

@@ -21,10 +21,11 @@ import re
 import sys
 import time
 from collections import Counter, defaultdict
-from urllib.parse import urljoin, urlparse, unquote
+from urllib.parse import quote, urljoin, urlparse, unquote, urlunsplit
 
 import aiohttp
 from bs4 import BeautifulSoup
+from yarl import URL
 from rich import box
 from rich.align import Align
 from rich.console import Console
@@ -68,9 +69,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "ext_list": "Ekstensi",
         "crawl_start": "Memulai crawl...",
         "crawling": "Crawling… {pages} halaman · {files} file",
-        "fetch_sizes": "Mengambil ukuran file...",
+        "fetch_sizes": "Mengecek URL & mengambil ukuran file...",
+        "checking_urls": "Mengecek URL (perbaikan 404)...",
         "size_task": "Ukuran file",
         "size_done": "Ukuran file · {got}/{total} didapat",
+        "encode_status": "Encode",
+        "encode_prompt": "Lakukan encode URL? (Y/n): ",
+        "fixed_404": "↻ {n} URL 404 berhasil diperbaiki dengan encode",
+        "still_404": "⚠ {n} URL tetap 404 (file memang tidak ada di server)",
         "found_title": "◈  FOUND FILES  ({n})  ◈",
         "no_files_title": "◈  NO FILES FOUND  ◈",
         "no_files_body": (
@@ -122,6 +128,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "help_concurrency": "Jumlah request paralel (default: 10)",
         "help_timeout": "Timeout per request dalam detik (default: 15)",
         "help_delay": "Delay antar batch dalam detik (default: 0)",
+        "help_encode": "Encode URL otomatis (spasi & char khusus -> %%20, %%26, dll; aktif default)",
+        "help_no_encode": "Jangan encode URL saat crawl (simpan URL mentah dari HTML)",
         "help_no_sizes": "Jangan ambil ukuran file (lebih cepat)",
         "help_robots": "Hormati robots.txt",
         "help_external": "Ikut tampilkan file dari domain lain (CDN, dsb)",
@@ -144,9 +152,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "ext_list": "Extensions",
         "crawl_start": "Starting crawl...",
         "crawling": "Crawling… {pages} pages · {files} files",
-        "fetch_sizes": "Fetching file sizes...",
+        "fetch_sizes": "Checking URLs & fetching file sizes...",
+        "checking_urls": "Checking URLs (404 repair)...",
         "size_task": "File sizes",
         "size_done": "File sizes · {got}/{total} resolved",
+        "encode_status": "Encode",
+        "encode_prompt": "Encode URLs? (Y/n): ",
+        "fixed_404": "↻ {n} 404 URL(s) fixed by encoding",
+        "still_404": "⚠ {n} URL(s) still return 404 (file missing on server)",
         "found_title": "◈  FOUND FILES  ({n})  ◈",
         "no_files_title": "◈  NO FILES FOUND  ◈",
         "no_files_body": (
@@ -198,6 +211,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "help_concurrency": "Number of parallel requests (default: 10)",
         "help_timeout": "Timeout per request in seconds (default: 15)",
         "help_delay": "Delay between batches in seconds (default: 0)",
+        "help_encode": "Auto-encode URLs (spaces & special chars -> %%20, %%26, etc; on by default)",
+        "help_no_encode": "Do not encode URLs while crawling (keep raw HTML URLs)",
         "help_no_sizes": "Skip file size lookup (faster)",
         "help_robots": "Respect robots.txt",
         "help_external": "Also list files from other domains (CDN, etc.)",
@@ -339,7 +354,23 @@ def show_banner() -> None:
 # ---------------------------------------------------------------------------
 # UTILITAS
 # ---------------------------------------------------------------------------
-def normalize_domain(domain: str) -> str | None:
+def encode_url(url: str) -> str:
+    """Percent-encode path/query agar spasi & char khusus tidak memutus link.
+
+    Banyak situs menulis href dengan spasi/karakter mentah (mis. `.../APBD 2025.pdf`).
+    Browser atau aplikasi chat sering memotong URL tersebut saat disalin, sehingga
+    menghasilkan 404 walaupun filenya ada.
+    """
+    try:
+        p = urlparse(url)
+        path = quote(unquote(p.path), safe="/-_.~:")
+        query = quote(unquote(p.query), safe="=&")
+        return urlunsplit((p.scheme, p.netloc, path, query, p.fragment))
+    except Exception:
+        return url
+
+
+def normalize_domain(domain: str, encode: bool = True) -> str | None:
     domain = (domain or "").strip()
     if not domain:
         return None
@@ -349,7 +380,8 @@ def normalize_domain(domain: str) -> str | None:
         p = urlparse(domain)
         if not p.netloc:
             return None
-        return domain.rstrip("/")
+        result = domain.rstrip("/")
+        return encode_url(result) if encode else result
     except Exception:
         return None
 
@@ -444,7 +476,7 @@ def robots_blocked(path: str, disallowed: list[str]) -> bool:
 # ---------------------------------------------------------------------------
 # CRAWLER
 # ---------------------------------------------------------------------------
-async def process_page(session, url, timeout):
+async def process_page(session, url, timeout, encode_urls: bool = True):
     """Ambil halaman, kembalikan (final_url, daftar_link_absolut, error_or_None)."""
     links = []
     try:
@@ -503,7 +535,7 @@ async def process_page(session, url, timeout):
         full = full.split("#")[0]
         if not full.startswith(("http://", "https://")):
             continue
-        resolved.append(full)
+        resolved.append(encode_url(full) if encode_urls else full)
 
     return final, resolved, None
 
@@ -527,7 +559,8 @@ async def resolve_seed(session, seed, timeout):
 
 
 async def crawl(seed, extensions, max_depth, max_pages, concurrency, timeout,
-               delay, respect_robots, allow_external, progress, crawl_task):
+               delay, respect_robots, allow_external, progress, crawl_task,
+               encode_urls: bool = True):
     base_host = urlparse(seed).netloc
     visited: set[str] = set()
     queued: set[str] = {seed}
@@ -567,7 +600,7 @@ async def crawl(seed, extensions, max_depth, max_pages, concurrency, timeout,
             if not batch:
                 break
 
-            tasks = [process_page(session, url, timeout) for url, _ in batch]
+            tasks = [process_page(session, url, timeout, encode_urls) for url, _ in batch]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
             for (url, depth), res in zip(batch, results):
@@ -608,51 +641,87 @@ async def crawl(seed, extensions, max_depth, max_pages, concurrency, timeout,
     return found, pages_crawled, errors, disallowed
 
 
-async def fetch_sizes(found_urls, concurrency, timeout):
+async def fetch_sizes_and_fix(found_urls, concurrency, timeout):
+    """Ambil ukuran file sekaligus perbaiki URL yang 404 dengan versi ter-encode.
+
+    Mengembalikan (sizes, replacements, still_404):
+      - sizes        : {url_akhir: ukuran_bytes}
+      - replacements : {url_lama: url_ter-encode_yang_berhasil}
+      - still_404    : jumlah URL yang tetap 404 setelah dicoba di-encode
+    """
     sizes = {}
+    replacements = {}
+    still_404 = 0
     if not found_urls:
-        return sizes
+        return sizes, replacements, still_404
     connector = aiohttp.TCPConnector(limit=concurrency, ssl=False)
     headers = {"User-Agent": USER_AGENT}
     session_timeout = aiohttp.ClientTimeout(total=timeout + 5)
     async with aiohttp.ClientSession(connector=connector, timeout=session_timeout, headers=headers) as session:
         sem = asyncio.Semaphore(concurrency)
 
+        async def probe(u, strict: bool = False):
+            """Cek status + ukuran via HEAD, fallback GET Range: bytes=0-0.
+
+            strict=True memakai `encoded=True` agar `%26`, `%28`, `%20` tidak
+            di-decode ulang yarl — ini yang membedakan URL mentah vs ter-encode
+            di mata server yang ketat.
+            """
+            req_timeout = aiohttp.ClientTimeout(total=timeout)
+            enc = encode_url(u)
+            req_url = URL(enc, encoded=True) if strict else URL(enc)
+            try:
+                async with session.head(req_url, allow_redirects=True, timeout=req_timeout) as resp:
+                    if resp.status == 200:
+                        cl = resp.headers.get("content-length")
+                        return 200, int(cl) if cl and cl.isdigit() else None
+                    if resp.status == 404:
+                        return 404, None
+            except Exception:
+                pass
+            try:
+                async with session.get(req_url, headers={"Range": "bytes=0-0"}, allow_redirects=True,
+                                      timeout=req_timeout) as resp:
+                    size = None
+                    cr = resp.headers.get("content-range")
+                    if cr and "/" in cr:
+                        tail = cr.rsplit("/", 1)[-1].strip()
+                        if tail.isdigit():
+                            size = int(tail)
+                    if size is None:
+                        cl = resp.headers.get("content-length")
+                        if cl and cl.isdigit():
+                            size = int(cl)
+                    return resp.status, size
+            except Exception:
+                return 0, None
+
         async def one(url):
             async with sem:
-                # HEAD
-                try:
-                    async with session.head(url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                        cl = resp.headers.get("content-length")
-                        if cl and cl.isdigit():
-                            return url, int(cl)
-                except Exception:
-                    pass
-                # fallback: GET dengan range
-                try:
-                    async with session.get(url, headers={"Range": "bytes=0-0"}, allow_redirects=True,
-                                          timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                        cr = resp.headers.get("content-range")
-                        if cr and "/" in cr:
-                            tail = cr.rsplit("/", 1)[-1].strip()
-                            if tail.isdigit():
-                                return url, int(tail)
-                        cl = resp.headers.get("content-length")
-                        if cl and cl.isdigit():
-                            return url, int(cl)
-                except Exception:
-                    pass
-                return url, None
+                status, size = await probe(url)
+                if status == 404:
+                    # coba ulang dengan encoding penuh (%26, %28, %29, ...)
+                    status2, size2 = await probe(url, strict=True)
+                    if 200 <= status2 < 400:
+                        enc = encode_url(url)
+                        return url, (enc if enc != url else None), size2, None
+                    return url, None, None, 404
+                return url, None, size, None
 
         tasks = [one(u) for u in found_urls]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for r in results:
             if isinstance(r, Exception):
                 continue
-            url, size = r
-            if size is not None:
+            old, new, size, err = r
+            url = new or old
+            if new:
+                replacements[old] = new
+            if err == 404:
+                still_404 += 1
+            elif size is not None:
                 sizes[url] = size
-    return sizes
+    return sizes, replacements, still_404
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +946,8 @@ def parse_args():
     p.add_argument("-c", "--concurrency", type=int, default=10, help=t("help_concurrency"))
     p.add_argument("-t", "--timeout", type=int, default=15, help=t("help_timeout"))
     p.add_argument("--delay", type=float, default=0.0, help=t("help_delay"))
+    p.add_argument("--encode", dest="encode", action="store_true", default=None, help=t("help_encode"))
+    p.add_argument("--no-encode", dest="encode", action="store_false", help=t("help_no_encode"))
     p.add_argument("--no-sizes", action="store_true", help=t("help_no_sizes"))
     p.add_argument("--respect-robots", action="store_true", help=t("help_robots"))
     p.add_argument("--external", action="store_true", help=t("help_external"))
@@ -912,7 +983,20 @@ def main():
         console.print(f"[bold red]{t('err_empty_domain')}[/bold red]")
         sys.exit(1)
 
-    seed = normalize_domain(domain_raw)
+    # encode URL: flag CLI > prompt interaktif > aktif default (non-TTY)
+    if args.encode is None:
+        if sys.stdin.isatty() and not args.quiet:
+            ans = console.input(f"[bold bright_cyan]{t('encode_prompt')}[/bold bright_cyan]").strip().lower()
+            do_encode = ans not in ("n", "no", "tidak", "t")
+        else:
+            do_encode = True
+    else:
+        do_encode = args.encode
+
+    if args.encode is None and sys.stdin.isatty() and not args.quiet:
+        console.print()
+
+    seed = normalize_domain(domain_raw, encode=do_encode)
     if not seed:
         console.print(f"[bold red]{t('err_invalid_target')}[/bold red] {domain_raw}")
         sys.exit(1)
@@ -935,6 +1019,8 @@ def main():
 
     console.print(f"[bold white]{t('target'):<10}[/bold white]: [cyan]{seed}[/cyan]")
     console.print(f"[bold white]{t('ext'):<10}[/bold white]: [cyan]{', '.join(extensions)}[/cyan]")
+    console.print(f"[bold white]{t('encode_status'):<10}[/bold white]: "
+                  f"[cyan]{'ON' if do_encode else 'OFF'}[/cyan]")
     console.print(f"[bold white]{t('depth')}[/bold white]     : [cyan]{args.depth}[/cyan]   "
                   f"[bold white]{t('max_pages')}[/bold white]: [cyan]{args.max_pages}[/cyan]   "
                   f"[bold white]{t('concurrency')}[/bold white]: [cyan]{args.concurrency}[/cyan]")
@@ -972,18 +1058,30 @@ def main():
                     seed, extensions_set, args.depth, args.max_pages,
                     args.concurrency, args.timeout, args.delay,
                     args.respect_robots, args.external, progress, crawl_task_id,
+                    encode_urls=do_encode,
                 )
             )
 
-            # ambil ukuran
-            if not args.no_sizes and found:
-                progress.update(crawl_task_id, description=t("fetch_sizes"))
+            # cek status URL + ambil ukuran; URL 404 dicoba ulang dengan encode
+            if found:
+                progress.update(crawl_task_id,
+                                description=t("checking_urls") if args.no_sizes else t("fetch_sizes"))
                 size_task = progress.add_task(t("size_task"), total=len(found))
-                sizes = asyncio.run(fetch_sizes(list(found.keys()), args.concurrency, args.timeout))
+                sizes, replacements, still_404 = asyncio.run(
+                    fetch_sizes_and_fix(list(found.keys()), args.concurrency, args.timeout)
+                )
                 progress.update(
                     size_task, completed=len(found),
                     description=t("size_done", got=len(sizes), total=len(found)),
                 )
+                if args.no_sizes:
+                    sizes = {}
+                for old, new in replacements.items():
+                    found[new] = found.pop(old)
+                if replacements:
+                    console.print(f"[bold yellow]{t('fixed_404', n=len(replacements))}[/bold yellow]")
+                if still_404:
+                    console.print(f"[bold yellow]{t('still_404', n=still_404)}[/bold yellow]")
 
     except KeyboardInterrupt:
         console.print(f"\n[bold yellow]{t('stopped_by_user')}[/bold yellow]")
